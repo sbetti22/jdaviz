@@ -4,14 +4,15 @@ import threading
 import warnings
 from contextlib import contextmanager
 from functools import cached_property
-from traitlets import Bool, Instance, List, Unicode, observe, default
+import numpy as np
+from traitlets import Any, Bool, Instance, List, Unicode, observe, default
 from ipywidgets import widget_serialization
 
 from glue_jupyter.common.toolbar_vuetify import read_icon
 from astropy.coordinates import SkyCoord
 from astropy.coordinates.builtin_frames import __all__ as all_astropy_frames
 from astropy.coordinates.name_resolve import NameResolveError
-from astropy.table import Table as astropyTable
+from astropy.table import Column, Table as astropyTable
 from astropy import units as u
 from astroquery.mast import MastMissions
 
@@ -50,6 +51,66 @@ from glue.core.message import (DataCollectionAddMessage, DataCollectionDeleteMes
 
 
 __all__ = ['BaseResolver', 'BaseConeSearchResolver', 'find_matching_resolver']
+
+
+class _MastTableSafeTable(astropyTable):
+    def __getitem__(self, item):
+        if item is None:
+            return Column([])
+        return super().__getitem__(item)
+
+
+def _patch_mast_table_none_column():
+    import mast_table.mast_table as mast_table_module
+    import mast_table.components.filter_widgets as filter_widgets
+
+    if getattr(mast_table_module, '_jdaviz_none_column_patched', False):
+        return
+
+    original_slide_or_select = mast_table_module.slide_or_select
+    original_table_range = mast_table_module.table_range
+    original_build_select_items = mast_table_module.build_select_items
+    original_build_select_filter_preview = mast_table_module.build_select_filter_preview
+    original_component_preview = filter_widgets.build_select_filter_preview
+
+    def slide_or_select(table, column):
+        if column is None:
+            return 'select'
+        return original_slide_or_select(table, column)
+
+    def table_range(table, column):
+        if column is None:
+            return (0, 0)
+        return original_table_range(table, column)
+
+    def build_select_items(column):
+        if column is None:
+            return [], False
+        return original_build_select_items(column)
+
+    def build_select_filter_preview(table, column, *args, **kwargs):
+        if column is None:
+            return [], astropyTable()
+        return original_build_select_filter_preview(table, column, *args, **kwargs)
+
+    def component_build_select_filter_preview(table, column, *args, **kwargs):
+        if column is None:
+            return [], astropyTable()
+        return original_component_preview(table, column, *args, **kwargs)
+
+    mast_table_module.slide_or_select = slide_or_select
+    mast_table_module.table_range = table_range
+    mast_table_module.build_select_items = build_select_items
+    mast_table_module.build_select_filter_preview = build_select_filter_preview
+    filter_widgets.build_select_filter_preview = component_build_select_filter_preview
+    mast_table_module._jdaviz_none_column_patched = True
+
+
+def _mast_table_safe_table(table):
+    _patch_mast_table_none_column()
+    if isinstance(table, _MastTableSafeTable):
+        return table
+    return _MastTableSafeTable(table)
 
 
 class FormatSelect(SelectPluginComponent):
@@ -219,12 +280,12 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
     # or pass it on directly to the parsers/importers
     treat_table_as_query = Bool(True).tag(sync=True)
 
-    observation_table = Instance(Table).tag(sync=True, **widget_serialization)
+    observation_table = Any().tag(sync=True, **widget_serialization)
     observation_table_populated = Bool(False).tag(sync=True)
     # Limit to type='science' when retrieving products for selected observation
     can_filter_science = Bool(False).tag(sync=True)
     limit_to_science_products = Bool(True).tag(sync=True)
-    file_table = Instance(Table).tag(sync=True, **widget_serialization)
+    file_table = Any().tag(sync=True, **widget_serialization)
     file_table_populated = Bool(False).tag(sync=True)
     spinner_success_message = Unicode("").tag(sync=True)
 
@@ -269,20 +330,30 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
 
         super().__init__(*args, **kwargs)
 
-        self.observation_table.enable_clear = False
+        if hasattr(self.observation_table, 'enable_clear'):
+            self.observation_table.enable_clear = False
+            self.observation_table.item_key = "Dataset"
+            self.observation_table.multiselect = True
+            self.observation_table._selected_rows_changed_callback = self.on_observation_select_changed
+        else:
+            observation_widget = (self._mast_table.widget
+                                  if self._observation_table_is_mast_table()
+                                  else self.observation_table)
+            observation_widget.observe(self.on_observation_select_changed,
+                                       names='selected_rows')
         self.observation_table.show_if_empty = False
         self.observation_table.show_rowselect = True
-        self.observation_table.item_key = "Dataset"
-        self.observation_table.multiselect = True
-        self.observation_table._selected_rows_changed_callback = self.on_observation_select_changed
 
-        self.file_table.enable_clear = False
+        if hasattr(self.file_table, 'enable_clear'):
+            self.file_table.enable_clear = False
+            self.file_table.item_key = "location"
+            self.file_table.multiselect = False
+            self.file_table.server_pagination = True
+            self.file_table._selected_rows_changed_callback = self.on_file_select_changed
+        else:
+            self.file_table.observe(self.on_file_select_changed, names='selected_rows')
         self.file_table.show_if_empty = False
         self.file_table.show_rowselect = True
-        self.file_table.item_key = "location"
-        self.file_table.multiselect = False
-        self.file_table.server_pagination = True
-        self.file_table._selected_rows_changed_callback = self.on_file_select_changed
 
         # Setup footprint selection
         if self.app is not None:
@@ -304,7 +375,7 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
 
         def custom_toolbar(viewer):
             if (self.parsed_input_is_query and self.treat_table_as_query and
-                    's_region' in self.observation_table.headers_avail):
+                    's_region' in self._observation_headers_avail()):
                 return viewer.toolbar._original_tools_nested[:3] + ['jdaviz:skewerregion', 'jdaviz:selectregion'], 'jdaviz:skewerregion'  # noqa: E501
             return None, None
 
@@ -333,6 +404,156 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         return Table(self,
                      name='observation_table',
                      title='Observations')
+
+    def _observation_table_is_mast_table(self):
+        return hasattr(self, '_mast_table') and self._mast_table is not None
+
+    def _observation_table_widget(self):
+        if self._observation_table_is_mast_table():
+            return self._mast_table.widget
+        return self.observation_table
+
+    def _observation_headers_avail(self):
+        return self._observation_table_widget().headers_avail
+
+    def _set_observation_headers_visible(self, headers):
+        self._observation_table_widget().headers_visible = headers
+
+    def _observation_filter_mask(self):
+        if self._observation_table_is_mast_table():
+            return self._mast_table.filter_mask
+        return np.ones(len(self.observation_table.items), dtype=bool)
+
+    def _on_observation_filter_mask(self, mask):
+        if not self._observation_table_is_mast_table():
+            return
+        mask = np.asarray(mask, dtype=bool)
+        previous_mask = getattr(self, '_last_observation_filter_mask', None)
+        if previous_mask is not None and np.array_equal(mask, previous_mask):
+            return
+        self._last_observation_filter_mask = mask.copy()
+        self._mast_table._set_filter_mask(mask)
+        if (self.custom_toolbar_enabled and self.parsed_input_is_query and
+                self.treat_table_as_query):
+            self._remove_observation_footprints()
+            self._display_observation_footprints()
+
+    def _render_mast_table_view(self):
+        import reacton
+        from mast_table.mast_table import MastTableView
+
+        widget, rc = reacton.render(
+            MastTableView(
+                self._mast_table.table,
+                base_mast_table=self._mast_table.widget,
+                on_filter_mask=self._on_observation_filter_mask,
+            )
+        )
+        self._mast_table_view_rc = rc
+        return widget
+
+    def _observation_table_items(self):
+        if self._observation_table_is_mast_table():
+            return [dict(row) for row in self._mast_table.table]
+        return self.observation_table.items
+
+    def _observation_selected_rows(self):
+        if self._observation_table_is_mast_table():
+            return [row for row in self._mast_table.selected_rows_table]
+        return self.observation_table.selected_rows
+
+    def _observation_selected_indices(self):
+        if self._observation_table_is_mast_table():
+            return list(np.flatnonzero(self._mast_table.selected_mask))
+        return [self.observation_table.items.index(row)
+                for row in self.observation_table.selected_rows]
+
+    def _clear_observation_table(self):
+        if self._observation_table_is_mast_table():
+            from mast_table import MastTable
+            self._mast_table = MastTable(_mast_table_safe_table(astropyTable()))
+            self.observation_table = self._mast_table.widget
+            self._mast_table.widget.show_if_empty = False
+            self._mast_table.widget.show_rowselect = True
+            self._mast_table.widget.observe(self.on_observation_select_changed,
+                                             names='selected_rows')
+            return
+        self.observation_table._clear_table()
+
+    def _set_observation_table_from_table(self, table):
+        if self._observation_table_is_mast_table():
+            from mast_table import MastTable
+            self._mast_table = MastTable(_mast_table_safe_table(table))
+            self.observation_table = self._render_mast_table_view()
+            self._mast_table.widget.show_if_empty = False
+            self._mast_table.widget.show_rowselect = True
+            self._mast_table.widget.observe(self.on_observation_select_changed,
+                                             names='selected_rows')
+            return
+        self.observation_table.set_all_items_from_table(table)
+
+    def _file_table_is_mast_table(self):
+        return hasattr(self, '_mast_file_table') and self._mast_file_table is not None
+
+    def _file_table_widget(self):
+        if self._file_table_is_mast_table():
+            return self._mast_file_table.widget
+        return self.file_table
+
+    def _file_table_items(self):
+        if self._file_table_is_mast_table():
+            return [dict(row) for row in self._mast_file_table.table]
+        return self.file_table.items
+
+    def _file_selected_rows(self):
+        if self._file_table_is_mast_table():
+            return [dict(row) for row in self._mast_file_table.selected_rows_table]
+        return self.file_table.selected_rows
+
+    def _render_mast_file_table_view(self):
+        import reacton
+        from mast_table.mast_table import MastTableView
+
+        widget, rc = reacton.render(
+            MastTableView(
+                self._mast_file_table.table,
+                base_mast_table=self._mast_file_table.widget,
+                on_filter_mask=self._mast_file_table._set_filter_mask,
+            )
+        )
+        self._mast_file_table_view_rc = rc
+        return widget
+
+    def _disable_mast_file_table_load_in_app(self):
+        self._mast_file_table.widget.enable_load_in_app = False
+
+    def _clear_file_table(self):
+        if self._file_table_is_mast_table():
+            from mast_table import MastTable
+            self._mast_file_table = MastTable(_mast_table_safe_table(astropyTable()),
+                                               enable_load_in_app=False)
+            self._disable_mast_file_table_load_in_app()
+            self.file_table = self._mast_file_table.widget
+            self._mast_file_table.widget.show_if_empty = False
+            self._mast_file_table.widget.show_rowselect = True
+            self._mast_file_table.widget.observe(self.on_file_select_changed,
+                                                  names='selected_rows')
+            return
+        self.file_table._clear_table()
+
+    def _set_file_table_from_table(self, table):
+        if self._file_table_is_mast_table():
+            from mast_table import MastTable
+            self._mast_file_table = MastTable(_mast_table_safe_table(table),
+                                               enable_load_in_app=False)
+            self._disable_mast_file_table_load_in_app()
+            self.file_table = self._render_mast_file_table_view()
+            self._mast_file_table.widget.show_if_empty = False
+            self._mast_file_table.widget.show_rowselect = True
+            self._mast_file_table.widget.observe(self.on_file_select_changed,
+                                                  names='selected_rows')
+            return
+        self.file_table.set_all_items_from_table(table)
 
     def _file_table_col_visible(self, colname):
         """
@@ -370,10 +591,11 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         if not change.get('new', False):
             return
         hide_location = self.app.state.settings.get('hide_file_table_location_column', False)
-        if hide_location and 'location' in self.file_table.headers_avail:
+        file_widget = self._file_table_widget()
+        if hide_location and 'location' in file_widget.headers_avail:
             # Remove location from headers_avail (dropdown) but keep in data
-            self.file_table.headers_avail = [
-                h for h in self.file_table.headers_avail if h != 'location'
+            file_widget.headers_avail = [
+                h for h in file_widget.headers_avail if h != 'location'
             ]
 
     def _on_app_settings_changed(self, new_settings_dict):
@@ -391,30 +613,35 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         hide_location = new_settings_dict.get('hide_file_table_location_column', False)
 
         # Update the _new_col_visible function with current settings
-        self.file_table._new_col_visible = self._file_table_col_visible
+        file_widget = self._file_table_widget()
+        if hasattr(file_widget, '_new_col_visible'):
+            file_widget._new_col_visible = self._file_table_col_visible
 
         # Check if location column exists in the actual data
-        location_in_data = (self.file_table._qtable is not None and
-                            'location' in self.file_table._qtable.colnames)
+        if self._file_table_is_mast_table():
+            location_in_data = ('location' in self._mast_file_table.table.colnames)
+        else:
+            location_in_data = (self.file_table._qtable is not None and
+                                'location' in self.file_table._qtable.colnames)
 
         if location_in_data:
             if hide_location:
                 # Remove location from both available and visible headers
-                self.file_table.headers_avail = [
-                    h for h in self.file_table.headers_avail if h != 'location'
+                file_widget.headers_avail = [
+                    h for h in file_widget.headers_avail if h != 'location'
                 ]
-                self.file_table.headers_visible = [
-                    h for h in self.file_table.headers_visible if h != 'location'
+                file_widget.headers_visible = [
+                    h for h in file_widget.headers_visible if h != 'location'
                 ]
             else:
                 # location should be available - add it back if missing
-                if 'location' not in self.file_table.headers_avail:
-                    self.file_table.headers_avail = (
-                        self.file_table.headers_avail + ['location']
+                if 'location' not in file_widget.headers_avail:
+                    file_widget.headers_avail = (
+                        file_widget.headers_avail + ['location']
                     )
-                if 'location' not in self.file_table.headers_visible:
-                    self.file_table.headers_visible = (
-                        self.file_table.headers_visible + ['location']
+                if 'location' not in file_widget.headers_visible:
+                    file_widget.headers_visible = (
+                        file_widget.headers_visible + ['location']
                     )
 
     def _on_collection_data_added(self, msg):
@@ -431,7 +658,7 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
             return
         if not (self.parsed_input_is_query and self.treat_table_as_query):
             return
-        if 's_region' not in self.observation_table.headers_avail:
+        if 's_region' not in self._observation_headers_avail():
             return
         # Get the viewer from the message
         if not hasattr(msg, 'viewer_id') or msg.viewer_id is None:
@@ -597,8 +824,8 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
             self.file_table_populated = False
             self.parsed_input_not_resolvable_message = str(e)
 
-            self.observation_table._clear_table()
-            self.file_table._clear_table()
+            self._clear_observation_table()
+            self._clear_file_table()
             self._update_format_items(reset_selection=True)
             return
 
@@ -609,8 +836,8 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
             self.file_table_populated = False
             self.parsed_input_not_resolvable_message = 'Parsed input is empty or None, cannot resolve.'  # noqa
 
-            self.observation_table._clear_table()
-            self.file_table._clear_table()
+            self._clear_observation_table()
+            self._clear_file_table()
             self._update_format_items(reset_selection=True)
             return
 
@@ -643,20 +870,20 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
                 self.file_table_populated = False
                 self.parsed_input_not_resolvable_message = ''
 
-                self.observation_table._clear_table()
-                self.file_table._clear_table()
+                self._clear_observation_table()
+                self._clear_file_table()
                 self._update_format_items(reset_selection=True)
                 return
 
             if self.treat_table_as_query and file_table is not None:
-                self.observation_table._clear_table()
-                self.file_table._clear_table()
+                self._clear_observation_table()
+                self._clear_file_table()
 
                 # When s_region is present the table is observation-level (e.g. a MAST
                 # search-results CSV with obs_id + dataURL + s_region). Fall through to
                 # the observation_table branch so footprint display works correctly.
                 if observation_table is None or 's_region' not in parsed_input_table.colnames:
-                    self.file_table.set_all_items_from_table(file_table)
+                    self._set_file_table_from_table(file_table)
 
                     # Technically input isn't complete yet but if we don't set this now
                     # the UI will appear bugged with the 'input is empty' message for astroquery
@@ -667,9 +894,10 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
                     self.parsed_input_not_resolvable_message = ''
                     return
 
-                self.observation_table.set_all_items_from_table(observation_table)
-                self.observation_table.headers_visible = [h for h in self.observation_table.headers_visible  # noqa
-                                                          if h not in ['s_region']]
+                self._set_observation_table_from_table(observation_table)
+                headers_visible = self._observation_table_widget().headers_visible
+                self._set_observation_headers_visible(
+                    [h for h in headers_visible if h not in ['s_region']])
 
                 # See 'input is empty' comment above
                 self.parsed_input_is_empty = False
@@ -682,11 +910,12 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
             elif self.treat_table_as_query and observation_table is not None:
                 # file_table is None but observation_table is not None
                 # (e.g. a table with Dataset + s_region but no URL-like column)
-                self.observation_table._clear_table()
-                self.file_table._clear_table()
-                self.observation_table.set_all_items_from_table(observation_table)
-                self.observation_table.headers_visible = [h for h in self.observation_table.headers_visible  # noqa
-                                                          if h not in ['s_region']]
+                self._clear_observation_table()
+                self._clear_file_table()
+                self._set_observation_table_from_table(observation_table)
+                headers_visible = self._observation_table_widget().headers_visible
+                self._set_observation_headers_visible(
+                    [h for h in headers_visible if h not in ['s_region']])
 
                 # See 'input is empty' comment above
                 self.parsed_input_is_empty = False
@@ -730,13 +959,14 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         if self.custom_toolbar_enabled and self.parsed_input_is_query and self.treat_table_as_query:
             self._sync_footprint_selection_to_viewers()
         # Fetch products if rows are selected
-        if len(self.observation_table.selected_rows) == 0:
+        selected_rows = self._observation_selected_rows()
+        if len(selected_rows) == 0:
             self._app.hub.broadcast(SnackbarMessage("No observation currently selected",
                                                     sender=self, color="warning"))
-            self.file_table._clear_table()
+            self._clear_file_table()
             self.file_table_populated = False
         else:
-            datasets = [row['Dataset'] for row in self.observation_table.selected_rows]
+            datasets = [row['Dataset'] for row in selected_rows]
             threading.Thread(target=self._fetch_and_populate_file_table,
                              args=(datasets,), daemon=True).start()
 
@@ -744,9 +974,13 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         results = self._get_product_list(self.guess_mission(datasets[0]), datasets)
         file_table = self._parsed_input_to_file_table(results)
         if file_table is not None:
-            self.file_table.selected_rows = []
-            self.file_table.selected_indices = []
-            self.file_table.set_all_items_from_table(file_table)
+            if self._file_table_is_mast_table():
+                self._mast_file_table.selected_mask = np.zeros(
+                    len(self._mast_file_table.table), dtype=bool)
+            else:
+                self.file_table.selected_rows = []
+                self.file_table.selected_indices = []
+            self._set_file_table_from_table(file_table)
             self.file_table_populated = True
             num_products = len(file_table)
             self.spinner_success_message = f"{num_products} products loaded"
@@ -799,9 +1033,7 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
 
         if selected_indices is not None:
             currently_selected = set()
-            for row in self.observation_table.selected_rows:
-                idx = self.observation_table.items.index(row)
-                currently_selected.add(idx)
+            currently_selected.update(self._observation_selected_indices())
 
             selected_indices_set = set(selected_indices)
             if msg.ctrl_key:
@@ -823,14 +1055,27 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
 
             # Update the table selection
             if currently_selected:
-                self.observation_table.select_rows(sorted(list(currently_selected)))
+                if self._observation_table_is_mast_table():
+                    mask = np.zeros(len(self._mast_table.table), dtype=bool)
+                    mask[sorted(list(currently_selected))] = True
+                    self._mast_table.selected_mask = mask
+                else:
+                    self.observation_table.select_rows(sorted(list(currently_selected)))
             else:
                 # Clear selection
-                self.observation_table.selected_rows = []
+                if self._observation_table_is_mast_table():
+                    self._mast_table.selected_mask = np.zeros(
+                        len(self._mast_table.table), dtype=bool)
+                else:
+                    self.observation_table.selected_rows = []
         else:
             # Clicked outside - deselect all
             if msg.mode == 'skewer':
-                self.observation_table.selected_rows = []
+                if self._observation_table_is_mast_table():
+                    self._mast_table.selected_mask = np.zeros(
+                        len(self._mast_table.table), dtype=bool)
+                else:
+                    self.observation_table.selected_rows = []
 
     def _on_viewer_added(self, msg):
         """When a new viewer is created, add footprints if toolbar is enabled."""
@@ -845,7 +1090,7 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         # Check if it's an image viewer
         if not _is_image_viewer(viewer):
             return
-        if 's_region' not in self.observation_table.headers_avail:
+        if 's_region' not in self._observation_headers_avail():
             return
         # Check if viewer has valid WCS before attempting to add footprints
         # New viewers may not have data/WCS yet, so we skip and wait for AddDataMessage
@@ -859,7 +1104,14 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         # Viewer has WCS, safe to add footprints
         self._add_footprints_to_viewer(viewer)
 
-    def on_file_select_changed(self, _=None):
+    def on_file_select_changed(self, change={}):
+        if self._file_table_is_mast_table():
+            selected = change.get('new', []) if isinstance(change, dict) else []
+            if len(selected) > 1:
+                mask = np.zeros(len(self._mast_file_table.table), dtype=bool)
+                mask[int(selected[-1])] = True
+                self._mast_file_table.selected_mask = mask
+                return
         self._clear_cache('output')
         self._update_format_items()
 
@@ -871,9 +1123,10 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         self._on_format_selected_changed()
 
     def get_selected_url(self):
-        if len(self.file_table.selected_rows) != 1:
+        selected_rows = self._file_selected_rows()
+        if len(selected_rows) != 1:
             return None
-        location = self.file_table.selected_rows[0]['location']
+        location = selected_rows[0]['location']
 
         # Check if it's a local file path (absolute, relative, or home directory)
         # or if it starts with a recognized URL scheme

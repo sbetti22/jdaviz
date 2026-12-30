@@ -443,7 +443,10 @@ class FootprintDisplayMixin:
                 if _is_image_viewer(viewer)]
 
     def _display_observation_footprints(self):
-        if 's_region' not in self.observation_table.headers_avail:
+        headers_avail = (self._observation_headers_avail()
+                         if hasattr(self, '_observation_headers_avail')
+                         else self.observation_table.headers_avail)
+        if 's_region' not in headers_avail:
             return
 
         image_viewers = self._get_image_viewers()
@@ -452,7 +455,15 @@ class FootprintDisplayMixin:
 
         regions = []
         region_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        observation_items = (self._observation_table_items()
+                             if hasattr(self, '_observation_table_items')
+                             else self.observation_table.items)
+        filter_mask = (self._observation_filter_mask()
+                       if hasattr(self, '_observation_filter_mask')
+                       else np.ones(len(observation_items), dtype=bool))
+        for idx, row in enumerate(observation_items):
+            if not filter_mask[idx]:
+                continue
             s_region_str = row.get('s_region', '')
 
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
@@ -484,7 +495,10 @@ class FootprintDisplayMixin:
 
         # Get all labels (row indices) from observation table
         all_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        observation_items = (self._observation_table_items()
+                             if hasattr(self, '_observation_table_items')
+                             else self.observation_table.items)
+        for idx, row in enumerate(observation_items):
             s_region_str = row.get('s_region', '')
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
                 continue
@@ -512,13 +526,23 @@ class FootprintDisplayMixin:
         if not image_viewers:
             return
 
-        selected_indices = set()
-        for row in self.observation_table.selected_rows:
-            idx = self.observation_table.items.index(row)
-            selected_indices.add(idx)
+        selected_indices = set(
+            self._observation_selected_indices()
+            if hasattr(self, '_observation_selected_indices')
+            else [self.observation_table.items.index(row)
+                  for row in self.observation_table.selected_rows]
+        )
 
         valid_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        observation_items = (self._observation_table_items()
+                             if hasattr(self, '_observation_table_items')
+                             else self.observation_table.items)
+        filter_mask = (self._observation_filter_mask()
+                       if hasattr(self, '_observation_filter_mask')
+                       else np.ones(len(observation_items), dtype=bool))
+        for idx, row in enumerate(observation_items):
+            if not filter_mask[idx]:
+                continue
             s_region_str = row.get('s_region', '')
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
                 continue
@@ -538,7 +562,15 @@ class FootprintDisplayMixin:
         # Build regions from table
         regions = []
         region_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        observation_items = (self._observation_table_items()
+                             if hasattr(self, '_observation_table_items')
+                             else self.observation_table.items)
+        filter_mask = (self._observation_filter_mask()
+                       if hasattr(self, '_observation_filter_mask')
+                       else np.ones(len(observation_items), dtype=bool))
+        for idx, row in enumerate(observation_items):
+            if not filter_mask[idx]:
+                continue
             s_region_str = row.get('s_region', '')
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
                 continue

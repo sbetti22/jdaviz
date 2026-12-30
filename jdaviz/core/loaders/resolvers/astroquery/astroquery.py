@@ -1,7 +1,9 @@
 from astropy import units as u
+from astropy.table import Table
+from mast_table import MastTable
 
 
-from traitlets import Unicode, List
+from traitlets import Unicode, List, default
 
 from jdaviz.core.registries import loader_resolver_registry
 from jdaviz.core.template_mixin import SelectPluginComponent
@@ -34,6 +36,20 @@ class AstroqueryResolver(BaseConeSearchResolver):
 
         # Listen for changes to app.state.settings
         self.app.state.add_callback('settings', self._on_app_settings_changed)
+
+    @default('observation_table')
+    def _default_observation_table(self):
+        from jdaviz.core.loaders.resolvers.resolver import _mast_table_safe_table
+        self._mast_table = MastTable(_mast_table_safe_table(Table()))
+        return self._mast_table.widget
+
+    @default('file_table')
+    def _default_file_table(self):
+        from jdaviz.core.loaders.resolvers.resolver import _mast_table_safe_table
+        self._mast_file_table = MastTable(_mast_table_safe_table(Table()),
+                                           enable_load_in_app=False)
+        self._mast_file_table.widget.enable_load_in_app = False
+        return self._mast_file_table.widget
 
     def _on_app_settings_changed(self, new_settings_dict):
         """
