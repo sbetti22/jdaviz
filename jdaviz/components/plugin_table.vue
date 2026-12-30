@@ -123,7 +123,7 @@
                 <div class="range-filter-inputs">
                   <v-text-field
                     :model-value="range_input_value(header, 0)"
-                    :type="DATE_COLUMNS.has(header) ? 'datetime-local' : 'number'"
+                    :type="is_date_column(header) ? 'datetime-local' : 'number'"
                     density="compact"
                     variant="underlined"
                     hide-details
@@ -131,7 +131,7 @@
                   ></v-text-field>
                   <v-text-field
                     :model-value="range_input_value(header, 1)"
-                    :type="DATE_COLUMNS.has(header) ? 'datetime-local' : 'number'"
+                    :type="is_date_column(header) ? 'datetime-local' : 'number'"
                     density="compact"
                     variant="underlined"
                     hide-details
@@ -236,6 +236,9 @@ export default {
     },
   },
   methods: {
+    is_date_column(header) {
+      return DATE_COLUMNS.has(header);
+    },
     column_values(header) {
       if (this.filter_choices?.[header]) {
         return [...this.filter_choices[header]].sort((a, b) =>
