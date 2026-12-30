@@ -20,6 +20,10 @@ class AstroqueryResolver(BaseConeSearchResolver):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.observation_table.show_search = True
+        self.observation_table.filter_label = 'Filter observations'
+        self.file_table.show_search = True
+        self.file_table.filter_label = 'Filter files'
 
         # Get list of available telescopes, filtering out disabled ones
         self.can_filter_science = True

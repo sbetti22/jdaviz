@@ -1,4 +1,5 @@
 import inspect
+import json
 import os
 import logging
 import re
@@ -6,6 +7,7 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
+from datetime import date, datetime
 from functools import cached_property, wraps
 
 from astropy.utils.exceptions import AstropyUserWarning
@@ -452,7 +454,9 @@ class FootprintDisplayMixin:
 
         regions = []
         region_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        filtered_items = self.observation_table._get_filtered_items(
+            self.observation_table.items)
+        for row in filtered_items:
             s_region_str = row.get('s_region', '')
 
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
@@ -461,7 +465,7 @@ class FootprintDisplayMixin:
                 continue
             region = stcs_string2region(s_region_str)
             regions.append(region)
-            region_labels.append(idx)
+            region_labels.append(self.observation_table.items.index(row))
 
         if not regions:
             return
@@ -518,13 +522,15 @@ class FootprintDisplayMixin:
             selected_indices.add(idx)
 
         valid_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        filtered_items = self.observation_table._get_filtered_items(
+            self.observation_table.items)
+        for row in filtered_items:
             s_region_str = row.get('s_region', '')
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
                 continue
             if not is_stcs_string(s_region_str):
                 continue
-            valid_labels.append(idx)
+            valid_labels.append(self.observation_table.items.index(row))
 
         # Update selection in all viewers
         for viewer in image_viewers:
@@ -538,7 +544,9 @@ class FootprintDisplayMixin:
         # Build regions from table
         regions = []
         region_labels = []
-        for idx, row in enumerate(self.observation_table.items):
+        filtered_items = self.observation_table._get_filtered_items(
+            self.observation_table.items)
+        for row in filtered_items:
             s_region_str = row.get('s_region', '')
             if not s_region_str or (isinstance(s_region_str, str) and s_region_str.strip() == ''):
                 continue
@@ -546,7 +554,7 @@ class FootprintDisplayMixin:
                 continue
             region = stcs_string2region(s_region_str)
             regions.append(region)
-            region_labels.append(idx)
+            region_labels.append(self.observation_table.items.index(row))
 
         if not regions:
             return
@@ -6522,6 +6530,10 @@ class Table(PluginSubcomponent):
     show_if_empty = Bool(True).tag(sync=True)
     enable_clear = Bool(True).tag(sync=True)
     clear_btn_lbl = Unicode('Clear Table').tag(sync=True)
+    show_search = Bool(False).tag(sync=True)
+    filter_label = Unicode('Filter table').tag(sync=True)
+    column_filters = Dict({}).tag(sync=True)
+    filter_choices = Dict({}).tag(sync=True)
 
     # Server-side pagination traitlets
     server_pagination = Bool(False).tag(sync=True)
@@ -6547,6 +6559,7 @@ class Table(PluginSubcomponent):
         self._table_name = name
         self._all_items = []  # full item cache for server-side pagination
         self._selected_rows_changed_callback = selected_rows_changed_callback
+        self._column_filters_changed_callback = None
         self._clear_callback = clear_callback
         self._enable_load_into_app = enable_load_into_app
         self._object_loader = None
@@ -6561,12 +6574,89 @@ class Table(PluginSubcomponent):
     def user_api(self):
         expose = ('export_table',
                   'select_rows', 'select_all',
-                  'select_none')
+                  'select_none', 'set_column_filters')
         if self.enable_clear:
             expose += ('clear_table',)
         if self._enable_load_into_app:
             expose += ('loaders',)
-        return UserApiWrapper(self, expose)
+        return UserApiWrapper(self, expose, readonly=('column_filters',))
+
+    def set_column_filters(self, filters):
+        """Set exact-value and range filters using normal Python values."""
+        if not isinstance(filters, dict):
+            raise TypeError("filters must be a dictionary")
+        normalized = {}
+        for header, value in filters.items():
+            if isinstance(value, dict) and 'min' in value and 'max' in value:
+                def range_number(item):
+                    if isinstance(item, datetime):
+                        return item.timestamp()
+                    if isinstance(item, date):
+                        return datetime.combine(
+                            item, datetime.min.time()).timestamp()
+                    if isinstance(item, str):
+                        try:
+                            return datetime.fromisoformat(
+                                item.replace('Z', '+00:00')).timestamp()
+                        except ValueError:
+                            return float(item)
+                    return float(item)
+
+                min_value = range_number(value['min'])
+                max_value = range_number(value['max'])
+                if min_value > max_value:
+                    raise ValueError("range min cannot exceed range max")
+                if not self.server_pagination:
+                    full_values = []
+                    for item in self.items:
+                        try:
+                            full_values.append(range_number(item.get(header)))
+                        except (TypeError, ValueError):
+                            pass
+                    if (full_values and min_value == min(full_values) and
+                            max_value == max(full_values)):
+                        continue
+                normalized[header] = {'min': min_value, 'max': max_value}
+                continue
+            values = value if isinstance(value, list) else [value]
+            keys = []
+            for item in values:
+                key = self._json_filter_key(header, item)
+                if key not in keys:
+                    keys.append(key)
+            if keys:
+                normalized[header] = keys
+        self.column_filters = normalized
+
+    def _json_filter_key(self, header, item):
+        if isinstance(item, str):
+            try:
+                parsed = json.loads(item)
+                if isinstance(parsed, str) and json.dumps(parsed, ensure_ascii=False) == item:
+                    return item
+            except json.JSONDecodeError:
+                pass
+
+        if isinstance(item, (SkyCoord, u.Quantity)) or hasattr(item, 'to_string'):
+            item = self._json_safe(header, item)
+        elif isinstance(item, np.ndarray):
+            item = item.tolist()
+        elif isinstance(item, np.generic):
+            item = item.item()
+        if isinstance(item, (datetime, date)):
+            item = item.isoformat()
+
+        dtype = None
+        if self._qtable is not None and header in self._qtable.colnames:
+            dtype = self._qtable[header].dtype
+        if dtype is not None and dtype.kind == 'f' and isinstance(item, (int, float)):
+            item = float(item)
+        elif dtype is not None and dtype.kind in 'iu' and isinstance(item, float):
+            if item.is_integer():
+                item = int(item)
+
+        item = self._json_safe(header, item)
+        return json.dumps(item, ensure_ascii=False, separators=(',', ':'))
 
     @property
     def loaders(self):
@@ -6623,12 +6713,53 @@ class Table(PluginSubcomponent):
         opts = self.table_options
         page = opts.get('page', 1)
         per_page = opts.get('itemsPerPage', 10)
+        all_items = getattr(self, '_filtered_all_items', self._all_items)
         if per_page == -1:
-            self.items = self._all_items
+            self.items = all_items
             return
         start = (page - 1) * per_page
         end = start + per_page
-        self.items = self._all_items[start:end]
+        self.items = all_items[start:end]
+
+    @observe('column_filters')
+    def _column_filters_changed(self, change):
+        """Apply filters to the full server-paginated cache."""
+        if self._column_filters_changed_callback is not None:
+            self._column_filters_changed_callback(self.column_filters)
+        if not self.server_pagination or not self._all_items:
+            return
+        filtered = self._get_filtered_items(self._all_items)
+        self._filtered_all_items = filtered
+        self.server_items_length = len(filtered)
+        self.table_options = {**self.table_options, 'page': 1}
+        self._push_current_page()
+
+    def _get_filtered_items(self, items):
+        filtered = list(items)
+        for header, value in self.column_filters.items():
+            if isinstance(value, dict) and 'min' in value and 'max' in value:
+                def in_range(item):
+                    item_value = item.get(header)
+                    if isinstance(item_value, (int, float)):
+                        item_value = float(item_value)
+                    elif isinstance(item_value, str):
+                        try:
+                            item_value = datetime.fromisoformat(
+                                item_value.replace('Z', '+00:00')).timestamp()
+                        except ValueError:
+                            try:
+                                item_value = float(item_value)
+                            except ValueError:
+                                return False
+                    return (isinstance(item_value, (int, float)) and
+                            value['min'] <= item_value <= value['max'])
+                filtered = [item for item in filtered if in_range(item)]
+            elif isinstance(value, list):
+                filtered = [
+                    item for item in filtered
+                    if self._json_filter_key(header, item.get(header)) in value
+                ]
+        return filtered
 
     def set_all_items(self, all_items):
         """
@@ -6636,12 +6767,45 @@ class Table(PluginSubcomponent):
         Stores all items in cache and pushes only the current page.
         """
         self._all_items = all_items
+        self._filtered_all_items = all_items
+        self.filter_choices = self._filter_choices(all_items) if self.server_pagination else {}
         self.server_items_length = len(all_items)
+        if self.column_filters:
+            self.column_filters = {}
         self.table_options = {**self.table_options, 'page': 1}
         if self.server_pagination:
             self._push_current_page()
         else:
             self.items = all_items
+
+    def _filter_choices(self, all_items):
+        choices = {}
+        for item in all_items:
+            for header, value in item.items():
+                key = self._json_filter_key(header, value)
+                header_choices = choices.setdefault(header, {})
+                header_choices.setdefault(key, {
+                    'title': 'null' if value is None else str(value),
+                    'value': key
+                })
+        return {header: list(values.values()) for header, values in choices.items()}
+
+    # def _filter_choices(self, all_items):
+    #     choices = {}
+    #     for item in all_items:
+    #         for header, value in item.items():
+    #             key = json.dumps(
+    #                             value,
+    #                             ensure_ascii=False,
+    #                             separators=(',', ':'),
+    #                             default=lambda item: item.item() if isinstance(item, np.generic) else str(item)
+    #                         )
+    #             header_choices = choices.setdefault(header, {})
+    #             header_choices.setdefault(key, {
+    #                 'title': 'null' if value is None else str(value),
+    #                 'value': key
+    #             })
+    #     return {header: list(values.values()) for header, values in choices.items()}
 
     def set_all_items_from_table(self, table):
         """
@@ -6841,6 +7005,9 @@ class Table(PluginSubcomponent):
         self.selected_indices = []
         self._qtable = None
         self._all_items = []
+        self._filtered_all_items = []
+        self.column_filters = {}
+        self.filter_choices = {}
         if self.server_pagination:
             self.server_items_length = 0
         if self._skip_empty_columns:

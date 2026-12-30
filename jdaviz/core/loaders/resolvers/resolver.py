@@ -275,6 +275,7 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
         self.observation_table.item_key = "Dataset"
         self.observation_table.multiselect = True
         self.observation_table._selected_rows_changed_callback = self.on_observation_select_changed
+        self.observation_table._column_filters_changed_callback = self._on_observation_filter_changed
 
         self.file_table.enable_clear = False
         self.file_table.show_if_empty = False
@@ -739,6 +740,14 @@ class BaseResolver(PluginTemplateMixin, CustomToolbarToggleMixin, FootprintDispl
             datasets = [row['Dataset'] for row in self.observation_table.selected_rows]
             threading.Thread(target=self._fetch_and_populate_file_table,
                              args=(datasets,), daemon=True).start()
+
+    def _on_observation_filter_changed(self, _=None):
+        if not self.custom_toolbar_enabled:
+            return
+        if not (self.parsed_input_is_query and self.treat_table_as_query):
+            return
+        self._remove_observation_footprints()
+        self._display_observation_footprints()
 
     def _fetch_and_populate_file_table(self, datasets):
         results = self._get_product_list(self.guess_mission(datasets[0]), datasets)
