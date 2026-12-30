@@ -188,11 +188,11 @@
 <script>
 const RANGE_COLUMNS = new Set([
   'targ_ra', 'targ_dec', 'date_obs', 'duration', 'ang_sep',
-  'sci_ra', 'sci_dec', 'sci_actual_duration',
+  'sci_ra', 'sci_dec', 'sci_actual_duration', 'publicReleaseDate',
   'sci_stop_time', 'sci_start_time', 'sci_release_date'
 ]);
 const DATE_COLUMNS = new Set([
-  'date_obs', 'sci_stop_time', 'sci_start_time', 'sci_release_date'
+  'date_obs', 'sci_stop_time', 'sci_start_time', 'sci_release_date', 'publicReleaseDate'
 ]);
 
 export default {
